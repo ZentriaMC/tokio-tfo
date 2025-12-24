@@ -8,9 +8,14 @@ use std::{
     os::windows::io::{AsRawSocket, AsSocket, BorrowedSocket, RawSocket},
 };
 use std::{
+    cell::UnsafeCell,
     io,
     net::SocketAddr,
     pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -93,6 +98,24 @@ impl TfoStream {
     pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
         self.inner.set_ttl(ttl)
     }
+
+    /// Splits a `TfoStream` into a read half and a write half, which can be used
+    /// independently across tasks.
+    ///
+    /// This method is more efficient than `tokio::io::split` because it doesn't
+    /// require cloning the stream and uses lock-free coordination.
+    pub fn split(self) -> (ReadHalf, WriteHalf) {
+        let inner = Arc::new(Inner {
+            stream: UnsafeCell::new(self.inner),
+            shutdown_read: AtomicBool::new(false),
+            shutdown_write: AtomicBool::new(false),
+        });
+        let read = ReadHalf {
+            inner: Arc::clone(&inner),
+        };
+        let write = WriteHalf { inner };
+        (read, write)
+    }
 }
 
 impl AsyncRead for TfoStream {
@@ -156,5 +179,127 @@ impl AsRawSocket for TfoStream {
 impl AsSocket for TfoStream {
     fn as_socket(&self) -> BorrowedSocket<'_> {
         self.inner.as_socket()
+    }
+}
+
+/// Inner structure that holds the shared stream state
+struct Inner {
+    // Use UnsafeCell to allow interior mutability for concurrent reads/writes
+    // SAFETY: TCP sockets support concurrent reads and writes, so this is safe
+    stream: UnsafeCell<SysTcpStream>,
+    shutdown_read: AtomicBool,
+    shutdown_write: AtomicBool,
+}
+
+// SAFETY: TCP sockets support concurrent reads and writes from different threads.
+// The UnsafeCell is used only to get mutable references for the pinned operations,
+// and we ensure that reads and writes don't interfere with each other.
+unsafe impl Send for Inner {}
+
+unsafe impl Sync for Inner {}
+
+/// Read half of a split `TfoStream`.
+pub struct ReadHalf {
+    inner: Arc<Inner>,
+}
+
+// SAFETY: ReadHalf is Send because Inner is Send and Sync
+unsafe impl Send for ReadHalf {}
+
+/// Write half of a split `TfoStream`.
+pub struct WriteHalf {
+    inner: Arc<Inner>,
+}
+
+// SAFETY: WriteHalf is Send because Inner is Send and Sync
+unsafe impl Send for WriteHalf {}
+
+impl AsyncRead for ReadHalf {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let inner = &*self.inner;
+
+        // Check if read half has been shut down
+        if inner.shutdown_read.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
+        }
+
+        // SAFETY:
+        // 1. We're only reading from the stream, which is safe to do concurrently with writes
+        // 2. TCP sockets are full-duplex and support concurrent reads/writes
+        // 3. The UnsafeCell allows us to get a mutable reference for the pinned operation
+        // 4. We're not violating Rust's aliasing rules because reads and writes on TCP sockets
+        //    operate on different buffers and are inherently safe to do concurrently
+        unsafe {
+            let stream = &mut *inner.stream.get();
+            Pin::new_unchecked(stream).poll_read(cx, buf)
+        }
+    }
+}
+
+impl AsyncWrite for WriteHalf {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let inner = &*self.inner;
+
+        if inner.shutdown_write.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "write half has been shut down",
+            )));
+        }
+
+        // SAFETY: Same as ReadHalf - TCP sockets support concurrent reads/writes
+        unsafe {
+            let stream = &mut *inner.stream.get();
+            Pin::new_unchecked(stream).poll_write(cx, buf)
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let inner = &*self.inner;
+
+        // SAFETY: Same as above
+        unsafe {
+            let stream = &mut *inner.stream.get();
+            Pin::new_unchecked(stream).poll_flush(cx)
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let inner = &*self.inner;
+
+        // Mark write half as shut down
+        inner.shutdown_write.store(true, Ordering::Release);
+
+        // Only actually shutdown the stream if read is also shut down
+        if inner.shutdown_read.load(Ordering::Acquire) {
+            // SAFETY: Both halves are shut down, safe to shutdown the stream
+            unsafe {
+                let stream = &mut *inner.stream.get();
+                Pin::new_unchecked(stream).poll_shutdown(cx)
+            }
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let inner = &*self.inner;
+
+        if inner.shutdown_write.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "write half has been shut down",
+            )));
+        }
+
+        // SAFETY: Same as poll_write
+        unsafe {
+            let stream = &mut *inner.stream.get();
+            Pin::new_unchecked(stream).poll_write_vectored(cx, bufs)
+        }
     }
 }

@@ -22,7 +22,7 @@ use std::{
 
 use pin_project::pin_project;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, Interest, ReadBuf},
     net::{TcpSocket, TcpStream as TokioTcpStream},
 };
 
@@ -115,6 +115,21 @@ impl TfoStream {
         };
         let write = WriteHalf { inner };
         (read, write)
+    }
+
+    #[inline]
+    pub fn try_io<R>(&self, interest: Interest, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+        self.inner.try_io(interest, f)
+    }
+
+    #[inline]
+    pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_read_ready(cx)
+    }
+
+    #[inline]
+    pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_write_ready(cx)
     }
 }
 
@@ -236,6 +251,13 @@ impl AsyncRead for ReadHalf {
     }
 }
 
+impl AsFd for ReadHalf {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        let stream = self.inner.as_ref().stream.get();
+        unsafe { &*stream }.as_fd()
+    }
+}
+
 impl AsyncWrite for WriteHalf {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let inner = &*self.inner;
@@ -301,5 +323,12 @@ impl AsyncWrite for WriteHalf {
             let stream = &mut *inner.stream.get();
             Pin::new_unchecked(stream).poll_write_vectored(cx, bufs)
         }
+    }
+}
+
+impl AsFd for WriteHalf {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        let stream = self.inner.as_ref().stream.get();
+        unsafe { &*stream }.as_fd()
     }
 }

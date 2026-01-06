@@ -5,7 +5,7 @@ use std::{
     os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd},
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
-    task::{self, Poll, Waker},
+    task::{self, Context, Poll, Waker},
     time::Duration,
 };
 
@@ -164,6 +164,44 @@ impl TcpStream {
 
     pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
         call_socket_api!(self.set_ttl_v4(ttl))
+    }
+
+    pub fn try_io<R>(&self, interest: Interest, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+        match &self.stream {
+            TcpStreamOption::Connected(stream) => stream.try_io(interest, f),
+            TcpStreamOption::Connecting { .. } => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            TcpStreamOption::Empty => unreachable!("stream must be either connecting or connected"),
+        }
+    }
+
+    pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &self.stream {
+            TcpStreamOption::Connected(stream) => stream.poll_read_ready(cx),
+            TcpStreamOption::Connecting { .. } => Poll::Pending,
+            TcpStreamOption::Empty => unreachable!("stream must be either connecting or connected"),
+        }
+    }
+
+    pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &self.stream {
+            TcpStreamOption::Connected(stream) => stream.poll_write_ready(cx),
+            TcpStreamOption::Connecting { .. } => {
+                // When in FastOpenConnect state, poll_write will immediately attempt
+                // to write using sendto with MSG_FASTOPEN, so we can return Ready.
+                // The socket is not yet registered with Tokio's reactor, but for
+                // a new socket, it's typically immediately writable.
+                //
+                // Note: If sendto would block (EAGAIN), poll_write will return an error.
+                // The caller should handle this and retry. Once the connection progresses
+                // (either to FastOpenConnecting or Connected state), the socket will be
+                // registered with Tokio's reactor and we can properly poll it.
+                match self.state {
+                    TcpStreamState::FastOpenConnect => Poll::Ready(Ok(())),
+                    _ => Poll::Pending,
+                }
+            }
+            TcpStreamOption::Empty => unreachable!("stream must be either connecting or connected"),
+        }
     }
 }
 

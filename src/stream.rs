@@ -332,3 +332,64 @@ impl AsFd for WriteHalf {
         unsafe { &*stream }.as_fd()
     }
 }
+
+#[cfg(feature = "tokio-splice2")]
+impl tokio_splice2::AsyncReadFd for TfoStream {
+    #[inline]
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_read_ready(cx)
+    }
+
+    #[inline]
+    fn try_io_read<R>(&self, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+        self.try_io(Interest::READABLE, f)
+    }
+}
+
+#[cfg(feature = "tokio-splice2")]
+impl tokio_splice2::AsyncWriteFd for TfoStream {
+    #[inline]
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_write_ready(cx)
+    }
+
+    #[inline]
+    fn try_io_write<R>(&self, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+        self.try_io(Interest::WRITABLE, f)
+    }
+}
+
+#[cfg(feature = "tokio-splice2")]
+impl tokio_splice2::IsNotFile for TfoStream {}
+
+#[cfg(feature = "tokio-splice2")]
+impl tokio_splice2::AsyncReadFd for ReadHalf {
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let stream = self.inner.as_ref().stream.get();
+        unsafe { &*stream }.poll_read_ready(cx)
+    }
+
+    fn try_io_read<R>(&self, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+        let stream = self.inner.as_ref().stream.get();
+        unsafe { &*stream }.try_io(Interest::READABLE, f)
+    }
+}
+
+#[cfg(feature = "tokio-splice2")]
+impl tokio_splice2::IsNotFile for ReadHalf {}
+
+#[cfg(feature = "tokio-splice2")]
+impl tokio_splice2::AsyncWriteFd for WriteHalf {
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let stream = self.inner.as_ref().stream.get();
+        unsafe { &*stream }.poll_write_ready(cx)
+    }
+
+    fn try_io_write<R>(&self, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+        let stream = self.inner.as_ref().stream.get();
+        unsafe { &*stream }.try_io(Interest::WRITABLE, f)
+    }
+}
+
+#[cfg(feature = "tokio-splice2")]
+impl tokio_splice2::IsNotFile for WriteHalf {}
